@@ -166,7 +166,7 @@ void app_main(void)
                        CONFIG_APP_VIB_THRESHOLD_ON_MG / 1000.0f,
                        CONFIG_APP_VIB_THRESHOLD_OFF_MG / 1000.0f);
 
-    /* 默认按"传感器不可用"起步：只有 IMU 初始化成功才降到 NORMAL。
+    /* 启动及采样中断后，等检测任务收齐一窗新样本再上报有效读数。
      * 反过来（默认 NORMAL）会让坏掉的传感器上报 rms=0/NORMAL。 */
     g_edge.state = EDGE_STATE_UNKNOWN;
     g_dht.valid = false;
@@ -214,7 +214,7 @@ void app_main(void)
         ESP_LOGE(TAG, "mqtt start failed");
     }
 
-    ESP_LOGI(TAG, "=== %d tasks launched, heap free=%u ===", APP_TASK_COUNT,
+    ESP_LOGI(TAG, "=== %d tasks launched, heap free=%u ===", APP_TASK_COUNT - !g_app.imu_ok,
              (unsigned)esp_get_free_heap_size());
 
     for (;;) {

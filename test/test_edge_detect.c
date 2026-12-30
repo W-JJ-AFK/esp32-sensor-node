@@ -18,6 +18,7 @@
 
 #include "edge_detect.h"
 #include "imu_ring.h"
+#include "edge_stream.h"
 #include "topic.h"
 
 #define SAMPLE_PERIOD_US (10 * 1000) /* 100 Hz */
@@ -397,6 +398,98 @@ static void test_topic_contract(void)
           "truncated id must be rejected");
 }
 
+static void test_stream_loss_and_recovery(void)
+{
+    printf("test_stream_loss_and_recovery\n");
+    edge_detector_t d;
+    edge_detector_init(&d, ALPHA, TH_ON, TH_OFF);
+    edge_snapshot_t v = {.state = EDGE_STATE_UNKNOWN};
+    imu_sample_t s = {.az = 1.0f};
+    for (int i = 1; i <= 20; ++i) {
+        s.ts_us = i * SAMPLE_PERIOD_US;
+        edge_stream_update(&d, &v, &s, s.ts_us);
+        if (i == 19) {
+            CHECK(v.state == EDGE_STATE_UNKNOWN, "cold RMS window is not a reading");
+        }
+    }
+    CHECK(v.state == EDGE_STATE_NORMAL, "20 fresh samples should be valid");
+
+    /* 允许短暂 I2C 延迟，250 ms 无数据则不得再发布上次的值。 */
+    edge_stream_update(&d, &v, NULL, 449999);
+    CHECK(v.state == EDGE_STATE_NORMAL, "brief pause should not invalidate readings");
+    edge_stream_update(&d, &v, NULL, 450000);
+    CHECK(v.state == EDGE_STATE_UNKNOWN, "missing samples must invalidate telemetry");
+    CHECK(!d.primed && d.win_count == 0, "stale samples must leave the RMS window");
+    edge_detector_set_thresholds(&d, 0.7f, 0.4f);
+    bool fired = false;
+    for (int i = 0; i < 20; i++) {
+        s.ts_us = 500000 + i * SAMPLE_PERIOD_US;
+        s.ax = 1.0f;
+        s.az = 0.0f; /* 姿态已改变，不能把断线前的重力向量带回来。 */
+        fired |= edge_stream_update(&d, &v, &s, s.ts_us);
+        if (i == 18) {
+            CHECK(v.state == EDGE_STATE_UNKNOWN, "do not publish a partial recovery window");
+        }
+    }
+    CHECK(v.state == EDGE_STATE_NORMAL && !fired && v.rms == 0.0f,
+          "recovery must re-prime gravity and use only fresh readings");
+    CHECK(d.threshold_on == 0.7f && d.threshold_off == 0.4f, "keep user thresholds");
+}
+
+static void test_stream_gap_in_batch(void)
+{
+    printf("test_stream_gap_in_batch\n");
+    edge_detector_t d;
+    edge_detector_init(&d, ALPHA, TH_ON, TH_OFF);
+    edge_snapshot_t v = {.state = EDGE_STATE_UNKNOWN};
+    imu_sample_t s = {.az = 1.0f};
+    int alarms = 0;
+    for (int i = 1; i <= 50; ++i) {
+        s.ts_us = i * SAMPLE_PERIOD_US;
+        s.ax = i <= 20 ? 0.0f : ((i % 2) ? -1.0f : 1.0f);
+        alarms += edge_stream_update(&d, &v, &s, s.ts_us);
+    }
+    CHECK(alarms == 1 && v.peak > TH_ON, "setup must include a real alarm");
+    /* 检测任务恢复调度后，批内时间戳也可能跨越断流点。 */
+    s.ts_us = 800000;
+    edge_stream_update(&d, &v, &s, s.ts_us);
+    CHECK(v.state == EDGE_STATE_UNKNOWN && v.rms == 0 && v.peak == 0,
+          "old alarm and peak must not leak across sample gaps");
+    CHECK(d.win_count == 1, "first fresh sample should start a new window");
+    for (int i = 1; i <= 50; ++i) {
+        s.ts_us += SAMPLE_PERIOD_US;
+        s.ax = (i % 2) ? -1.0f : 1.0f;
+        alarms += edge_stream_update(&d, &v, &s, s.ts_us);
+    }
+    CHECK(alarms == 1 && v.state == EDGE_STATE_ALARM,
+          "stream restart must not bypass the alarm cooldown");
+    edge_stream_update(&d, &v, NULL, 1600000);
+    CHECK(v.state == EDGE_STATE_UNKNOWN && v.peak == 0,
+          "even an active alarm goes unknown on loss");
+    s.ts_us = 1350000;
+    edge_stream_update(&d, &v, &s, 1700000);
+    CHECK(d.win_count == 0 && v.state == EDGE_STATE_UNKNOWN,
+          "expired buffered samples cannot restart the stream");
+}
+
+static void test_step_timing(void)
+{
+    printf("test_step_timing\n");
+    edge_detector_t d;
+    edge_detector_init(&d, ALPHA, TH_ON, TH_OFF);
+    for (int i = 0; i < 20; i++)
+        edge_detector_feed(&d, 0, 0, 1, i * SAMPLE_PERIOD_US, NULL);
+    int first_warning = 0, first_alarm = 0;
+    for (int k = 1; k <= 30; k++) {
+        const bool fire = edge_detector_feed(&d, 0.72f, 0, 1, (19 + k) * SAMPLE_PERIOD_US, NULL);
+        if (d.state == EDGE_STATE_WARNING && !first_warning) first_warning = k;
+        if (fire && !first_alarm) first_alarm = k;
+    }
+    CHECK(first_warning == 17 && first_alarm == 21,
+          "expected raw X step warning at 17 and alarm at 21, got %d/%d",
+          first_warning, first_alarm);
+}
+
 int main(void)
 {
     printf("=== edge_detect / imu_ring / topic host tests ===\n");
@@ -410,6 +503,9 @@ int main(void)
     test_sensor_unknown_state();
     test_ring_buffer();
     test_topic_contract();
+    test_stream_loss_and_recovery();
+    test_stream_gap_in_batch();
+    test_step_timing();
 
     printf("\n%d checks, %d failure(s)\n", g_checks, g_failures);
     printf("%s\n", g_failures == 0 ? "PASS" : "FAIL");

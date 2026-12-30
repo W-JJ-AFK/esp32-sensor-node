@@ -64,7 +64,7 @@ typedef struct {
     float        rms;
     float        peak;
     edge_state_t state;
-    int64_t      ts_ms;
+    int64_t      last_sample_us;  /* 仅由检测任务使用，和 esp_timer 同一时钟 */
 } edge_snapshot_t;
 
 /** 待上报的告警事件（定长，可直接进 FreeRTOS 队列）。 */

@@ -1,22 +1,19 @@
 # ESP32-S3 边缘振动监测节点
 
-[![build](https://github.com/W-JJ-AFK/esp32-sensor-node/actions/workflows/build.yml/badge.svg)](https://github.com/W-JJ-AFK/esp32-sensor-node/actions/workflows/build.yml)
 ![ESP-IDF](https://img.shields.io/badge/ESP--IDF-v5.3.2-000000)
 ![target](https://img.shields.io/badge/target-ESP32--S3-E7352C)
 ![lang](https://img.shields.io/badge/C-11-00599C)
 
-一块自己就能干活的振动监测节点：**100 Hz 采样 → 本地判定 → 200 ms 级告警 → 断网不丢、联网可调参**。
+ESP32-S3 以 100 Hz 采集 MPU6050 加速度，在本地计算振动强度并判警，通过 MQTT 与配套的 `edge-agent-system` 上位机通信。
 
-网络挂了本地检测照常跑；网络回来自动重连、重新上报在线状态、补发断网期间的告警。
-上位机（[edge-agent-system](https://github.com/W-JJ-AFK/edge-agent-system)）只负责解释和下发指令，**判定永远在设备侧**。
+设备能区分“当前静止”和“没有可用数据”。采样中断达到 250 ms 时，检测任务在下一次检查中清除旧窗口，屏幕隐藏旧读数。下一帧遥测携带 `valid=false` 和 `state=UNKNOWN`。启动或恢复后，集齐 20 个新样本才发布有效振动值。
 
-| 指标 | 实测值 |
+| 项目 | 本地验证结果 |
 |---|---|
-| 固件体积 | `iot_edge_node.bin` = 990,272 B ≈ 967 KB（app 分区 4 MB，余量 76%） |
-| 编译 | ESP-IDF **v5.3.2** + `xtensa-esp-elf`，**0 error / 0 warning** |
-| 主机侧测试 | **129 条断言 / 10 个测试函数，全绿**（不需要硬件，秒级） |
-| 代码规模 | `main/` 共 30 个 `.c/.h`，3,009 行 |
-| 检测延迟 | 信号 160 ms + 调度 ≤50 ms，**约 200 ms 量级**（推导见 [6.5](#65-检测延迟到底是多少)） |
+| 目标平台 | ESP32-S3，默认配置 N16R8，ESP-IDF v5.3.2 编译通过 |
+| 主机测试 | 13 个测试函数，144 条断言通过 |
+| 检测时序 | 指定阶跃输入在第 21 个新样本触发告警，见 [6.5](#65-检测延迟到底是多少) |
+| 验证范围 | 主机算法回放及目标平台构建，硬件时延和整机联调待测 |
 
 > 这个仓库只有一条规矩：**README 里每一句"它支持 X"，都必须能指到一行代码，或者一条你自己能跑出来的命令。**
 > 做不到的，全部写在 [11. 明确的边界](#11-明确的边界)里。
@@ -55,7 +52,7 @@
 
 所以这个节点的设计目标是三句话：
 
-1. **判定必须在本地闭环。** 断网期间检测不停、告警不丢（RAM 环形积压 64 条）。
+1. **本地判定。** 断网期间仍采集和检测。RAM 最多积压 64 条告警，满后覆盖最早记录，断电后清空。
 2. **上报的必须是"结论 + 可解释的量"**，不是原始波形。运维要看到 `rms=0.72 g / threshold=0.55 g`，而不是 2000 个浮点数。
 3. **每个参数都要说得出物理理由。** 为什么阈值 0.55 g、为什么窗口 20 点、为什么去重力时间常数 500 ms —— 见 [6](#6-检测算法)。
 
@@ -70,6 +67,7 @@
 | 20 点滑窗 RMS | 同上，`EDGE_WINDOW_SIZE 20` | `test_rms_value`：注入 ±0.4 g 方波，断言 RMS = 0.4 ± 0.05 |
 | 迟滞三态状态机 | 同上，`EDGE_STATE_NORMAL/WARNING/ALARM` | `test_hysteresis`：在进/出阈值之间来回抖动，断言保持 ALARM 不抖动 |
 | 第四态 `UNKNOWN`（传感器不可信） | `main/algo/edge_detect.h`，`feed()` 直接短路不产告警 | `test_sensor_unknown_state`：IMU 初始化失败后灌 200 个超阈样本，断言 0 次告警 |
+| 运行中断流与恢复 | `main/algo/edge_stream.c` 检查样本间隔与数据年龄 | `test_stream_loss_and_recovery`、`test_stream_gap_in_batch` |
 | 连续 5 次确认才告警 | `edge_detector_t.confirm_samples`（默认 5） | `test_confirm_count`：前 4 个样本只进 WARNING，第 5 个才 ALARM |
 | 严格大于才越阈 | 同上 | `test_threshold_is_strict`：把阈值设成实测 RMS 本身，断言**不**触发 |
 | 告警冷却 + 重发 | `cooldown_us` / `realert_us` | `test_cooldown`：冷却窗口内二次超限被吞掉，但状态仍升到 ALARM |
@@ -113,14 +111,15 @@
 
 ```bash
 # 0) 环境：ESP-IDF v5.3.2（需 ≥ v5.2，新 i2c_master 驱动从 5.2 起提供）
-git clone https://github.com/W-JJ-AFK/esp32-sensor-node && cd esp32-sensor-node
+cd esp32-sensor-node        # 使用压缩包内的源码
 
 # 1) 先跑算法层测试（不需要开发板，秒级）
 make -C test
-#   129 checks, 0 failure(s)
+#   144 checks, 0 failure(s)
 #   PASS
 
-# 2) 改成你自己的 WiFi / broker / 设备 ID
+# 2) 新工程首次设置目标，再配置 Wi-Fi、broker 和设备 ID
+idf.py set-target esp32s3
 idf.py menuconfig
 #   Edge Node Configuration
 #     WiFi SSID / password      ← 必须 2.4 GHz；S3 不支持 5 GHz
@@ -128,9 +127,8 @@ idf.py menuconfig
 #     SNTP server               ← 默认 ntp.aliyun.com；内网不通外网就留空
 #     device id                 ← 必须与 Agent 的 config.yaml 完全一致
 
-# 3) 编译烧写
-idf.py set-target esp32s3
-idf.py build                 # 实测：967 KB，0 error / 0 warning
+# 3) 确认开发板的 Flash、PSRAM 和引脚配置后再烧录
+idf.py build
 idf.py -p /dev/ttyUSB0 flash monitor      # Windows: -p COM3
 ```
 
@@ -164,7 +162,7 @@ WiFi 连不上也不影响本地判定 —— 这正是这个节点的卖点，�
 
 ```
         ┌──────────────┐  10ms   ┌──────────────┐
-        │  task_imu    │────────▶│  imu_ring    │  无锁 SPSC 环形缓冲（64 深度）
+        │  task_imu    │────────▶│  imu_ring    │  无锁 SPSC 环形缓冲（64 槽，可用 63）
         │  prio 5      │         │  (lock-free) │  满时丢新样本，绝不阻塞采样
         └──────────────┘         └──────┬───────┘
                                         │ 50ms 批量排空
@@ -198,7 +196,7 @@ WiFi 连不上也不影响本地判定 —— 这正是这个节点的卖点，�
 | `task_display` | 200 ms | 2 | 3072 | 组帧 → I2C 刷屏 | `main/tasks/task_display.c` |
 | `task_monitor` | 2000 ms | 1 | 2048 | 运行时健康度 | `main/tasks/task_monitor.c` |
 
-**为什么 IMU 优先级最高、显示最低：** 采样丢了补不回来（时序数据不可重建），显示晚 200 ms 人眼看不出来。
+IMU 任务优先级最高，以减少采样抖动。显示和健康监控任务允许更长的更新间隔。
 网络任务栈给到 6 KB，因为要拼 JSON 并给 TLS 预留余量。
 
 **为什么采样和判定要拆成两个任务：** 采样必须严格 10 ms 节拍；判定要算浮点（含 `sqrt`），
@@ -228,15 +226,14 @@ a_dyn  = a - g_est
 
 `α = dt/(τ+dt) = 0.01/(0.5+0.01) ≈ 0.02`，对应时间常数 τ ≈ 500 ms。
 
-- τ 太小 → 设备倾斜时重力估计跟不上，倾斜本身被当成"剧烈振动"
-- τ 太大 → 真实振动被当成重力吸收掉，告警迟钝
+- τ 较小时，重力估计更新更快，可能吸收部分振动分量。
+- τ 较大时，重力估计跟随姿态变化较慢，倾斜可能被误判为振动。
 
-500 ms 正好是"人手搬运设备"和"机械振动"的分界。首帧直接令 `g_est = a`（`primed` 标志），
-避免从零收敛时出现巨大瞬态。
+当前取约 500 ms，适合度需要结合设备振动频谱实测。首帧直接令 `g_est = a`，避免从零收敛产生瞬态。
 
 ### 6.2 滑窗 RMS
 
-对去重力后的三轴合成幅值做 20 点滑窗均方根（100 Hz × 20 点 = **200 ms 窗**）。
+对去重力后的三轴合成幅值计算 20 点滑窗均方根。采样频率为 100 Hz，窗口长度为 20 / 100 s，即 200 ms。
 
 用 RMS 而不是峰值：峰值对单个毛刺极敏感，RMS 反映能量，与振动的物理意义一致。
 
@@ -247,7 +244,7 @@ NORMAL  ──rms > on──────────▶ WARNING   （越阈，�
 WARNING ──连续 confirm 次──▶ ALARM     （确认故障 → 发告警）
 WARNING ──rms ≤ on─────────▶ NORMAL    （没确认就回落，不打扰）
 ALARM   ──连续 release 次──▶ NORMAL    （迟滞退出）
-UNKNOWN ──（任何输入）─────▶ UNKNOWN   （传感器不可信，不产告警）
+UNKNOWN ──（收齐 20 个新样本）──▶ 输出当前检测状态
 ```
 
 默认 `on = 0.55 g`、`off = 0.35 g`（`Kconfig` 可改）。**`off < on` 是关键**：
@@ -256,10 +253,9 @@ UNKNOWN ──（任何输入）─────▶ UNKNOWN   （传感器不可�
 WARNING 单独存在的意义：把"越阈"和"确认"拆开。既保留对瞬态冲击的敏感，
 又不会让一次采样毛刺触发告警。
 
-**为什么还要第四个状态 `UNKNOWN`：** MPU6050 没初始化成功时，`g_edge.rms` 恒为 0 ——
-在只看"有没有超阈"的逻辑里，这恰好是**最健康的样子**，屏幕显示 `NORMAL`、遥测报 `state:"NORMAL"`，
-运维完全看不出传感器已经死了。所以初始化失败必须先置 `UNKNOWN`，`feed()` 直接短路不产告警，
-上报时写 `state:"UNKNOWN"`，屏幕显示 `RMS --- G`。
+**数据有效性**由 `edge_stream_update()` 管理。若样本间隔达到 250 ms，或当前距最后一次有效采样已达 250 ms，则重置重力估计、滑窗、峰值和连续计数，保留阈值与告警冷却时间。检测任务每轮都会检查空缓冲。样本本身已过期时将被丢弃。
+
+MPU6050 初始配置失败时不会启动采集任务，修复接线后需重新启动设备。运行中短暂读失败后，只要驱动恢复返回有效样本，就会重新填充窗口。
 **"故障要么被看见，要么被当成正常"** —— 后者是嵌入式里最贵的一类 bug。
 
 ### 6.4 告警抑制
@@ -275,16 +271,13 @@ WARNING 单独存在的意义：把"越阈"和"确认"拆开。既保留对瞬�
 
 ### 6.5 检测延迟到底是多少
 
-很多简历写"检测延迟 < 50 ms"，这个数字经不起追问。真实推导：
+用 `test/test_edge_detect.c` 中的 `test_step_timing` 可以重放一个固定输入。
 
-1. 采样 10 ms 一点，窗口 20 点 → 窗口被新数据完全替换需要 **200 ms**
-2. 设振动从 0 阶跃到 0.72 g，阈值 0.55 g：RMS = 0.72 × √(k/20)，令其 > 0.55 需 k ≥ 12 → **12 点（120 ms）**越过阈值
-3. 再连续 5 点确认 → 第 16 点，即 **160 ms** 产出判定
-4. 检测任务 50 ms 一批消费 → 最坏再加 50 ms
+1. 以 10 ms 为间隔输入 20 个静止样本 `(0, 0, 1) g`。重力滤波系数取 0.02，触发阈值取 0.55 g。
+2. 将原始输入切换为 `(0.72, 0, 1) g`。重力估计仍在更新，去重力后的振动幅值随时间变化。
+3. 第 17 个新样本进入 WARNING，连续 5 点超阈后，第 21 个新样本触发 ALARM。
 
-**结论：约 200 ms 量级（160 ms 信号 + ≤50 ms 调度）。**
-
-窗口未填满的前 200 ms 内不判警，这是有意的：宁可晚 200 ms，也不要在上电头几帧就误报。
+从最后一个静止样本算起，模拟采样时间过去了 210 ms。实际时延取决于输入波形、采样节拍和检测任务调度，还需单独测量屏幕刷新或 MQTT 传输时间。
 
 ---
 
@@ -297,7 +290,7 @@ WARNING 单独存在的意义：把"越阈"和"确认"拆开。既保留对瞬�
 |---|---|---|---|---|
 | `devices/{id}/telemetry` | 0 | 否 | ↑ | 周期遥测，丢了下一帧补上 |
 | `devices/{id}/status` | 1 | **是** | ↑ | online/offline，同时作为 LWT |
-| `devices/{id}/alert` | 1 | 否 | ↑ | 告警，必须到达 |
+| `devices/{id}/alert` | 1 | 否 | ↑ | 告警，接收端按事件 ID 去重 |
 | `devices/{id}/cmd` | 1 | 否 | ↓ | 下行指令 |
 | `devices/{id}/cmd/ack` | 1 | 否 | ↑ | 执行回执 |
 
@@ -406,14 +399,14 @@ IMU 没初始化成功时 `set_threshold` 返回 `imu unavailable, threshold not
 
 ```bash
 make -C test
-# 10 个测试函数 / 129 条断言
-# 129 checks, 0 failure(s)
+# 13 个测试函数 / 144 条断言
+# 144 checks, 0 failure(s)
 # PASS
 ```
 
 覆盖：静止不告警、持续振动确认、第 N 次超限才确认、严格大于边界、迟滞不抖动、
 冷却抑制、RMS 数值正确性、传感器 `UNKNOWN` 态不产告警、环形缓冲容量与 FIFO 顺序、
-主题契约（36 条）。
+主题契约、断流边界、旧样本丢弃、恢复后重新填窗、单批数据中的采样缺口和阶跃响应。
 
 这一层存在的理由：嵌入式调试成本高（要烧板子、看串口）。把不依赖硬件的逻辑抽成纯 C，
 就能在电脑上用 gcc + `assert` 做真实回归测试。CI 里 `host-test` job 就是这么跑的。
@@ -423,8 +416,7 @@ make -C test
 `.github/workflows/build.yml` 在 `espressif/idf:release-v5.3` 容器里真跑
 `idf.py set-target esp32s3 && idf.py build`，并检查 `build/iot_edge_node.bin` 存在。
 
-这条门禁的意义：防止"README 写了一堆功能，仓库其实编不过"。CI 固定 v5.3 而不是"最新版"，
-因为 v5.3.2 是本机实际验证过的版本 —— 写"支持最新版"却没人验证过，是简历项目里最常见的虚标。
+在测试之外还要单独验证固件编译。本版在本地使用 ESP-IDF v5.3.2 验证。
 
 ### 9.3 真机联调
 
@@ -432,18 +424,17 @@ make -C test
 # 终端 1：看所有设备状态（含 LWT）
 mosquitto_sub -t 'devices/+/status' -v
 
-# 终端 2：手动下发指令
+# 终端 2：先订阅回执
+mosquitto_sub -t 'devices/vibration_01/cmd/ack' -v
+
+# 终端 3：在测试环境手动下发指令
 mosquitto_pub -t 'devices/vibration_01/cmd' -q 1 -m \
   '{"command_id":"cmd-manual-1","action":"set_threshold","value":0.8}'
-
-# 终端 3：看回执
-mosquitto_sub -t 'devices/vibration_01/cmd/ack' -v
 ```
 
 用对端仓库的 `make fault` 可以反向注入故障（模拟设备），验证上层链路。
 
-> 说明：本仓库的验证停留在"主机测试 + 真实编译 + 手工联调"。
-> **没有做过产线级长期运行验收**，这是它当前最大的短板，见 [11](#11-明确的边界)。
+> 本版完成主机测试和固件编译。上述硬件联调步骤、长时间运行和实机时延仍待验证。
 
 ---
 
@@ -470,6 +461,7 @@ idf.py menuconfig
 | 日志 | 含义 | 处理 |
 |---|---|---|
 | `MPU6050 init failed, vibration chain marked UNKNOWN` | I2C 没通（地址 0x68） | 查 SDA/SCL 是否反接、是否共地、模块 AD0 是否需接 |
+| `IMU data stale: UNKNOWN` | 采集断流，旧数据已失效 | 检查 MPU6050 读失败日志和 I2C 连接，恢复样本后观察 `IMU ready: 20 fresh samples` |
 | `OLED init failed, continuing headless` | 地址 0x3C 无应答 | 不影响功能；查供电与上拉 |
 | `DHT22 init failed` / 反复 `read failed (1/3)` | 单总线无响应 | **先接 4.7 kΩ 上拉**，再查 GPIO4 |
 | `WiFi SSID is still the placeholder` | 忘了 menuconfig | 回第 1 步 |
@@ -546,6 +538,7 @@ esp32-sensor-node/
 │   ├── app_main.c              # 初始化 + 指令分发（唯一的业务入口）
 │   ├── algo/                   # ★ 纯 C，可在主机上测试
 │   │   ├── edge_detect.[ch]    #   去重力 + 滑窗 RMS + 三态机
+│   │   ├── edge_stream.[ch]    #   采样超时、过期样本和恢复窗口
 │   │   └── imu_ring.[ch]       #   无锁 SPSC 环形缓冲
 │   ├── drivers/
 │   │   ├── dht22.[ch]          #   单总线，临界区只包单 bit
@@ -561,7 +554,7 @@ esp32-sensor-node/
 │   └── tasks/                  # 6 个任务，各自一个文件
 ├── test/
 │   ├── Makefile                # gcc，不需要 ESP-IDF
-│   └── test_edge_detect.c      # 10 个测试函数 / 129 条断言
+│   └── test_edge_detect.c      # 13 个测试函数 / 144 条断言
 └── tools/gen_font.py           # 重新生成字模头文件
 ```
 
@@ -593,7 +586,7 @@ if (head != tail) { *out = r->buf[tail]; ... }               // 再读数据
 但"关中断"的粒度决定代价：若用 `portENTER_CRITICAL` 包住整帧（起始信号 + 80 µs 响应 + 40 bit × 130 µs），
 累计关中断约 5 ms；而 100 Hz 采样每 10 ms 就要一次，等于一半时间在关中断，采样必然掉点。
 
-现在的做法只包住**单个 bit**（上升沿→下降沿，≤130 µs），起始信号和响应等待都在临界区之外。
+临界区覆盖单个数据位的读取，起始信号和响应等待位于临界区外。实际耗时受信号与超时路径影响。
 总共仍关中断 40 次，但每次极短。判位方式也从"数循环次数"改成**数高电平宽度**（`DHT_ONE_MIN_US 45`），
 对主频和优化等级不敏感。
 
@@ -633,7 +626,7 @@ if (head != tail) { *out = r->buf[tail]; ... }               // 再读数据
 | 一块板两个 device_id，LWT 怎么处理？ | LWT 是连接级属性，必须两条连接 | `mqtt_mgr.c` |
 | 为什么 `reboot` 要延迟？ | 立刻重启会让 ack 发不出去，上层判超时再狂重试 | `app_main.c` |
 | 设备时间不准会怎样？ | 会把 1970 写进 `timestamp`，上层排序/离线判定全错 | `time_sync.c`、`protocol.c` |
-| 检测延迟到底多少？ | 200 ms 量级，推导过程见 [6.5](#65-检测延迟到底是多少) | `edge_detect.c` |
+| 检测延迟到底多少？ | 指定阶跃输入第 21 个新样本触发告警，见 [6.5](#65-检测延迟到底是多少) | `test_step_timing` |
 
 ---
 

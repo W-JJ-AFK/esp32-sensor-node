@@ -1,6 +1,7 @@
 idf_component_register(
     SRCS "app_main.c"
          "algo/edge_detect.c"
+         "algo/edge_stream.c"
          "algo/imu_ring.c"
          "drivers/dht22.c"
          "drivers/mpu6050.c"
